@@ -20,6 +20,7 @@
 #include <fts.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <linux/fs.h>
 #include <linux/fsverity.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -481,6 +482,133 @@ static constexpr uint64_t kTarMaxFileSize  = uint64_t{1} << 40;
 static constexpr uint64_t kTarMaxTotalSize = uint64_t{1} << 40;
 static constexpr uint32_t kTarMaxEntries   = 100000;
 
+static constexpr const char* kRestoreNewDir = ".appbackup_new";
+static constexpr const char* kRestoreMovingDir = ".appbackup_moving";
+static constexpr const char* kRestoreOldDir = ".appbackup_old";
+static constexpr const char* kRestoreTempFile = ".appbackup_tmp";
+
+static bool isRestoreDir(const char* name) {
+    return !strcmp(name, kRestoreNewDir) || !strcmp(name, kRestoreMovingDir) ||
+            !strcmp(name, kRestoreOldDir);
+}
+
+static bool pathExists(const std::string& path) {
+    struct stat sb;
+    return lstat(path.c_str(), &sb) == 0;
+}
+
+static bool copyProjectId(const std::string& fromDir, const std::string& path) {
+    struct fsxattr dirAttr, attr;
+    unique_fd dir(open(fromDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    unique_fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (dir.get() < 0 || fd.get() < 0 || ioctl(dir.get(), FS_IOC_FSGETXATTR, &dirAttr) != 0 ||
+            ioctl(fd.get(), FS_IOC_FSGETXATTR, &attr) != 0) return false;
+    attr.fsx_projid = dirAttr.fsx_projid;
+    return ioctl(fd.get(), FS_IOC_FSSETXATTR, &attr) == 0;
+}
+
+static bool moveDirContents(const std::string& from, const std::string& to) {
+    std::vector<std::string> names;
+    {
+        std::unique_ptr<DIR, int (*)(DIR*)> dir(opendir(from.c_str()), closedir);
+        if (dir == nullptr) {
+            PLOG(ERROR) << "Failed to open " << from;
+            return false;
+        }
+        errno = 0;
+        while (struct dirent* de = readdir(dir.get())) {
+            if (strcmp(de->d_name, ".") && strcmp(de->d_name, "..") && !isRestoreDir(de->d_name)) {
+                names.push_back(de->d_name);
+            }
+            errno = 0;
+        }
+        if (errno != 0) {
+            PLOG(ERROR) << "Failed to read " << from;
+            return false;
+        }
+    }
+    for (const auto& name : names) {
+        const std::string src = from + "/" + name;
+        const std::string dest = to + "/" + name;
+        struct stat sb;
+        if (lstat(dest.c_str(), &sb) == 0) {
+            const int rc = S_ISDIR(sb.st_mode) ? delete_dir_contents_and_dir(dest, true)
+                                               : unlink(dest.c_str());
+            if (rc != 0) {
+                LOG(ERROR) << "Failed to replace " << dest;
+                return false;
+            }
+        }
+        if (rename(src.c_str(), dest.c_str()) == 0) continue;
+        if (errno == EXDEV && copyProjectId(to, src) && rename(src.c_str(), dest.c_str()) == 0) {
+            continue;
+        }
+        PLOG(ERROR) << "Failed to move " << src << " to " << dest;
+        return false;
+    }
+    return true;
+}
+
+static bool recoverRestoredData(const std::string& base) {
+    const std::string newDir = base + "/" + kRestoreNewDir;
+    const std::string movingDir = base + "/" + kRestoreMovingDir;
+    const std::string oldDir = base + "/" + kRestoreOldDir;
+    if (pathExists(oldDir)) {
+        if (pathExists(newDir)) {
+            if (!moveDirContents(base, newDir)) return false;
+            if (rename(oldDir.c_str(), movingDir.c_str()) != 0) {
+                PLOG(ERROR) << "Failed to roll back " << base;
+                return false;
+            }
+        } else if (delete_dir_contents_and_dir(oldDir, true) != 0) {
+            return false;
+        }
+    }
+    if (pathExists(movingDir)) {
+        if (!moveDirContents(movingDir, base)) return false;
+        if (rmdir(movingDir.c_str()) != 0) {
+            PLOG(ERROR) << "Failed to remove " << movingDir;
+            return false;
+        }
+    }
+    return delete_dir_contents_and_dir(newDir, true) == 0;
+}
+
+static void recoverInterruptedSwap(const std::string& base) {
+    if (!pathExists(base + "/" + kRestoreOldDir) && !pathExists(base + "/" + kRestoreMovingDir)) {
+        return;
+    }
+    LOG(WARNING) << "Recovering interrupted data restore in " << base;
+    if (!recoverRestoredData(base)) LOG(ERROR) << "Failed to recover " << base;
+}
+
+static bool swapRestoredData(const std::string& base) {
+    const std::string newDir = base + "/" + kRestoreNewDir;
+    const std::string movingDir = base + "/" + kRestoreMovingDir;
+    const std::string oldDir = base + "/" + kRestoreOldDir;
+    {
+        unique_fd fd(open(newDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        if (fd.get() < 0 || syncfs(fd.get()) != 0) {
+            PLOG(ERROR) << "Failed to sync " << newDir;
+            return false;
+        }
+    }
+    if (mkdir(movingDir.c_str(), 0700) != 0) {
+        PLOG(ERROR) << "Failed to create " << movingDir;
+        return false;
+    }
+    if (!moveDirContents(base, movingDir) || rename(movingDir.c_str(), oldDir.c_str()) != 0 ||
+            !moveDirContents(newDir, base) || rmdir(newDir.c_str()) != 0) {
+        PLOG(ERROR) << "Failed to swap restored data in " << base;
+        if (!recoverRestoredData(base)) LOG(ERROR) << "Failed to roll back " << base;
+        return false;
+    }
+    if (delete_dir_contents_and_dir(oldDir, true) != 0) {
+        LOG(WARNING) << "Failed to delete replaced data in " << oldDir;
+    }
+    return true;
+}
+
 static int tarTree(int fd, const std::string& path, const std::string& rel,
                    bool excludeCache, bool topLevel, std::vector<char>& ioBuf,
                    uint32_t& entryCount, uint64_t& totalSize) {
@@ -496,6 +624,8 @@ static int tarTree(int fd, const std::string& path, const std::string& rel,
         if (de == nullptr) return errno == 0 ? 0 : -errno;
         const char* nm = de->d_name;
         if (!strcmp(nm, ".") || !strcmp(nm, "..")) continue;
+
+        if (topLevel && isRestoreDir(nm)) continue;
 
         if (topLevel && excludeCache &&
                 (!strcmp(nm, "cache") || !strcmp(nm, "code_cache"))) {
@@ -1007,6 +1137,7 @@ binder::Status InstalldNativeService::createAppDataLocked(
     if (flags & FLAG_STORAGE_CE) {
         ScopedTrace tracer("ce");
         auto path = create_data_user_ce_package_path(uuid_, userId, pkgname);
+        recoverInterruptedSwap(path);
 
         auto status = createAppDataDirs(path, uid, uid, previousUid, cacheGid, seInfo, targetMode,
                                         projectIdApp, projectIdCache);
@@ -1034,6 +1165,7 @@ binder::Status InstalldNativeService::createAppDataLocked(
     if (flags & FLAG_STORAGE_DE) {
         ScopedTrace tracer("de");
         auto path = create_data_user_de_package_path(uuid_, userId, pkgname);
+        recoverInterruptedSwap(path);
 
         auto status = createAppDataDirs(path, uid, uid, previousUid, cacheGid, seInfo, targetMode,
                                         projectIdApp, projectIdCache);
@@ -2476,11 +2608,14 @@ binder::Status InstalldNativeService::untarAppDataExternal(
                     }
                 }
             }
-            unique_fd out(open(dest.c_str(),
-                    O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0660));
+            const std::string temp = dest.substr(0, dest.rfind('/') + 1) + kRestoreTempFile;
+            unlink(temp.c_str());
+            unique_fd out(open(temp.c_str(),
+                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0660));
             if (out.get() < 0) {
-                return error("untarAppDataExternal: cannot open " + dest);
+                return error("untarAppDataExternal: cannot open " + temp);
             }
+            auto removeTemp = android::base::make_scope_guard([&] { unlink(temp.c_str()); });
             {
                 struct stat outSb;
                 if (fstat(out.get(), &outSb) != 0 || !S_ISREG(outSb.st_mode)) {
@@ -2505,6 +2640,10 @@ binder::Status InstalldNativeService::untarAppDataExternal(
             if (fchown(out.get(), mediaUid, mediaUid) != 0 || fchmod(out.get(), 0660) != 0) {
                 return error("untarAppDataExternal: cannot set ownership or mode for " + dest);
             }
+            if (rename(temp.c_str(), dest.c_str()) != 0) {
+                return error("untarAppDataExternal: cannot replace " + dest);
+            }
+            removeTemp.Disable();
             totalExtracted += size;
         }
     }
@@ -2569,14 +2708,17 @@ binder::Status InstalldNativeService::untarAppData(
         base = ce ? create_data_user_ce_package_path(uuid_, userId, pkg)
                   : create_data_user_de_package_path(uuid_, userId, pkg);
 
-        if (delete_dir_contents(base, false) != 0) {
-            return error("untarAppData: failed to clear " + base);
-        }
-        if (ce) {
-            remove_path_xattr(base, kXattrInodeCache);
-            remove_path_xattr(base, kXattrInodeCodeCache);
+        if (!recoverRestoredData(base)) {
+            return error("untarAppData: failed to clean up a previous restore in " + base);
         }
     }
+
+    const std::string staging = base + "/" + kRestoreNewDir;
+    if (mkdir(staging.c_str(), 0700) != 0) {
+        return error("untarAppData: cannot create " + staging);
+    }
+    auto removeStaging = android::base::make_scope_guard(
+            [&] { delete_dir_contents_and_dir(staging, true); });
 
     const uid_t uid = multiuser_get_uid(userId, appId);
     std::vector<char> ioBuf(65536);
@@ -2617,20 +2759,21 @@ binder::Status InstalldNativeService::untarAppData(
         while (!clean.empty() && clean.back() == '/') clean.pop_back();
         if (clean.empty()) return error("untarAppData: empty tar path");
 
-        const std::string dest = base + "/" + clean;
+        const std::string dest = staging + "/" + clean;
         if (dest.size() >= PATH_MAX) {
             return error("untarAppData: path exceeds the filesystem limit");
         }
 
         if (type == '5') {
-            if (!tarMkdirsInternal(base, clean, uid)) {
-                return error(StringPrintf("untarAppData: mkdir failed under %s", base.c_str()));
+            if (!tarMkdirsInternal(staging, clean, uid)) {
+                return error(StringPrintf("untarAppData: mkdir failed under %s", staging.c_str()));
             }
         } else if (type == '0' || type == '\0') {
             const size_t slash = clean.find_last_of('/');
             if (slash != std::string::npos) {
-                if (!tarMkdirsInternal(base, clean.substr(0, slash), uid)) {
-                    return error(StringPrintf("untarAppData: mkdir failed under %s", base.c_str()));
+                if (!tarMkdirsInternal(staging, clean.substr(0, slash), uid)) {
+                    return error(StringPrintf("untarAppData: mkdir failed under %s",
+                            staging.c_str()));
                 }
             }
             unique_fd out(open(dest.c_str(),
@@ -2666,6 +2809,15 @@ binder::Status InstalldNativeService::untarAppData(
     }
 
     LOCK_PACKAGE_USER();
+    if (!swapRestoredData(base)) {
+        if (pathExists(base + "/" + kRestoreOldDir)) removeStaging.Disable();
+        return error("untarAppData: failed to replace data in " + base);
+    }
+    removeStaging.Disable();
+    if (ce) {
+        remove_path_xattr(base, kXattrInodeCache);
+        remove_path_xattr(base, kXattrInodeCodeCache);
+    }
     return restoreconAppDataLocked(uuid, packageName, userId, storageFlags, appId, seInfo);
 }
 
